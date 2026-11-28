@@ -386,6 +386,8 @@ ipcMain.handle('diagnose', async (e, { prof, st }) => {
   } catch (er) { bad('Диагностика не удалась: ' + er.message) }
   return { out, suspects: suspects.map(x => ({ file: x.file, name: x.name })) };
 });
+// Lime Launcher extras: CurseForge, снапшоты модов, плагины, локальный сервер + туннель
+require('./extras')({ ipcMain, app, shell, dialog, P, J, POST, dl, send, prog, rj, wj, fs, path, AdmZip, installMod, spawn, execFile, ensureVanilla, ensureJava, ROOT, UA });
 app.whenReady().then(() => {
   win = new BrowserWindow({ width: 1120, height: 720, minWidth: 900, minHeight: 600, autoHideMenuBar: true, backgroundColor: '#ffffff', title: 'Lime Launcher', icon: path.join(__dirname, 'icon.png'), webPreferences: { nodeIntegration: true, contextIsolation: false } });
   win.loadFile('index.html');
