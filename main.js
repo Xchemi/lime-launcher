@@ -387,7 +387,204 @@ ipcMain.handle('diagnose', async (e, { prof, st }) => {
   return { out, suspects: suspects.map(x => ({ file: x.file, name: x.name })) };
 });
 // Lime Launcher extras: CurseForge, снапшоты модов, плагины, локальный сервер + туннель
-require('./extras')({ ipcMain, app, shell, dialog, P, J, POST, dl, send, prog, rj, wj, fs, path, AdmZip, installMod, spawn, execFile, ensureVanilla, ensureJava, ROOT, UA });
+(function () {
+  const module = { exports: {} };
+// extras.js — CurseForge, снапшоты модов, плагины, локальный сервер + туннель для Lime Launcher
+const os = require('os');
+module.exports = function (c) {
+  const { ipcMain, app, shell, dialog, P, J, dl, send, rj, wj, fs, path, installMod, spawn, execFile, ensureVanilla, ensureJava } = c;
+  const safe = s => path.basename(String(s || ''));
+  const UA2 = { 'User-Agent': 'LimeLauncher/1.0 (https://github.com/Xchemi/lime-launcher)' };
+
+  /* ================= CurseForge ================= */
+  const CF = 'https://api.curseforge.com/v1', CFL = { forge: 1, fabric: 4, neoforge: 6 }, CFC = { mod: 6, resourcepack: 12, shader: 6552 };
+  const cfj = (u, key) => {
+    if (!key) throw new Error('Нужен API-ключ CurseForge: Настройки → CurseForge API key (бесплатно на console.curseforge.com)');
+    return J(CF + u, { headers: { ...UA2, 'x-api-key': key, Accept: 'application/json' } });
+  };
+  ipcMain.handle('cfsearch', async (e, { q, mc, loader, type = 'mod', key }) => {
+    const p = new URLSearchParams({ gameId: '432', classId: String(CFC[type] || 6), pageSize: '24', sortField: '2', sortOrder: 'desc', searchFilter: q || '' });
+    if (mc) p.set('gameVersion', mc);
+    if (type === 'mod' && CFL[loader]) p.set('modLoaderType', String(CFL[loader]));
+    const r = await cfj('/mods/search?' + p, key);
+    return r.data.map(m => ({ id: m.id, title: m.name, description: m.summary, downloads: m.downloadCount, icon: m.logo?.thumbnailUrl || '' }));
+  });
+  async function cfInstall(prof, id, key, type, seen) {
+    if (seen.has(id)) return; seen.add(id);
+    const p = new URLSearchParams({ gameVersion: prof.mc, pageSize: '15' });
+    if (type === 'mod' && CFL[prof.loader]) p.set('modLoaderType', String(CFL[prof.loader]));
+    const fl = (await cfj(`/mods/${id}/files?${p}`, key)).data.filter(f => f.isAvailable !== false).sort((a, b) => new Date(b.fileDate) - new Date(a.fileDate));
+    if (!fl.length) throw new Error(`Нет файла для ${prof.mc} / ${prof.loader}`);
+    const f = fl.find(x => x.downloadUrl);
+    if (!f) throw new Error('Автор запретил скачивание вне сайта CurseForge: скачайте .jar на сайте и перетащите его во вкладку «Мои моды»');
+    const sub = type === 'shader' ? 'shaderpacks' : type === 'resourcepack' ? 'resourcepacks' : 'mods';
+    await dl(f.downloadUrl, P('instances', prof.name, sub, safe(f.fileName)));
+    send('log', 'CurseForge: установлено ' + f.fileName + '\n');
+    if (type === 'mod') for (const d of f.dependencies || []) if (d.relationType === 3) { try { await cfInstall(prof, d.modId, key, 'mod', seen) } catch (er) { send('log', 'Зависимость CurseForge недоступна: ' + d.modId + ' (' + er.message + ')\n') } }
+    return seen.size;
+  }
+  ipcMain.handle('cfinstall', (e, { prof, id, type = 'mod', key }) => cfInstall(prof, +id, key, type, new Set()));
+
+  /* ================= Снапшоты модов ================= */
+  const snapDir = (n, ...a) => P('snapshots', safe(n), ...a), modsDir = n => P('instances', safe(n), 'mods');
+  const modFiles = d => { try { return fs.readdirSync(d).filter(f => /\.jar(\.disabled)?$/i.test(f)) } catch { return [] } };
+  const snapIds = n => { try { return fs.readdirSync(snapDir(n)).filter(x => /^\d+$/.test(x)).sort() } catch { return [] } };
+  function snapMake(n, label) {
+    const m = modsDir(n), fl = modFiles(m), root = snapDir(n), ids = snapIds(n);
+    const sig = JSON.stringify(fl.map(f => [f, fs.statSync(path.join(m, f)).size]).sort());
+    if (ids.length) { const lm = rj(path.join(root, ids[ids.length - 1], '_meta.json')); if (lm && lm.sig === sig) return null }
+    const id = String(Date.now()), d = path.join(root, id); fs.mkdirSync(d, { recursive: true });
+    for (const f of fl) { try { fs.linkSync(path.join(m, f), path.join(d, f)) } catch { fs.copyFileSync(path.join(m, f), path.join(d, f)) } }
+    wj(path.join(d, '_meta.json'), { t: Date.now(), label, count: fl.length, sig });
+    for (const old of ids.concat(id).slice(0, -20)) fs.rmSync(path.join(root, old), { recursive: true, force: true });
+    return id;
+  }
+  ipcMain.handle('snapmake', (e, { n, label }) => snapMake(n, String(label || 'sn_man')));
+  ipcMain.handle('snaplist', (e, n) => {
+    const cur = new Set(modFiles(modsDir(n)));
+    return snapIds(n).reverse().map(id => {
+      const meta = rj(snapDir(n, id, '_meta.json')) || {}, fl = modFiles(snapDir(n, id)), set = new Set(fl);
+      return { id, t: meta.t || +id, label: meta.label || '', count: fl.length, add: fl.filter(f => !cur.has(f)).length, rem: [...cur].filter(f => !set.has(f)).length };
+    });
+  });
+  ipcMain.handle('snaprestore', (e, { n, id }) => {
+    if (!/^\d+$/.test(String(id))) throw new Error('Неверный снапшот');
+    const d = snapDir(n, id), m = modsDir(n); if (!fs.existsSync(d)) throw new Error('Снапшот не найден');
+    snapMake(n, 'sn_back'); fs.mkdirSync(m, { recursive: true });
+    for (const f of modFiles(m)) fs.rmSync(path.join(m, f), { force: true });
+    for (const f of modFiles(d)) fs.copyFileSync(path.join(d, f), path.join(m, f));
+    return true;
+  });
+  ipcMain.handle('snapdel', (e, { n, id }) => { if (/^\d+$/.test(String(id))) fs.rmSync(snapDir(n, id), { recursive: true, force: true }); return true });
+
+  /* ================= Плагины ================= */
+  // Плагин: папка в .limelauncher/plugins/<имя>/ с plugin.json и скриптом (.js или .ts).
+  // ВАЖНО: vm — не настоящая песочница. Права ограничивают только API лаунчера. Ставьте плагины только от тех, кому доверяете.
+  const PD = P('plugins'), PST = P('plugins', '_state.json'), tabs = new Map(); let cache = null;
+  function runPlugin(info, dir, m) {
+    const vm = require('vm'), file = path.resolve(dir, m.main || 'index.js');
+    if (!file.startsWith(path.resolve(dir) + path.sep)) throw new Error('main указывает за пределы папки плагина');
+    let code = fs.readFileSync(file, 'utf8');
+    if (/\.ts$/i.test(file)) {
+      let ts; try { ts = require('typescript') } catch { throw new Error('Для .ts нужен пакет typescript (npm i typescript в папке лаунчера)') }
+      code = ts.transpileModule(code, { compilerOptions: { target: 'ES2020' } }).outputText;
+    }
+    const need = p => { if (!info.permissions.includes(p)) throw new Error('Нет разрешения ' + p) }, store = P('plugins', '_data', info.id + '.json');
+    const api = Object.freeze({
+      log: (...a) => send('log', '[' + info.name + '] ' + a.join(' ') + '\n'),
+      ui: Object.freeze({ addTab: t => { need('ui.tab'); const k = info.id + ':' + String((t && t.id) || 'main'); tabs.set(k, { key: k, title: String(t.title || info.name).slice(0, 20), icon: String(t.icon || '🧩').slice(0, 4), html: String(t.html || '').slice(0, 200000) }) } }),
+      storage: Object.freeze({ get: k => { need('storage'); return (rj(store) || {})[String(k)] }, set: (k, v) => { need('storage'); const o = rj(store) || {}; o[String(k)] = v; wj(store, o) } }),
+      network: Object.freeze({ fetch: async (u, o = {}) => { need('network.fetch'); if (!/^https:\/\//i.test(String(u))) throw new Error('Разрешены только https-адреса'); const r = await fetch(u, { headers: UA2, method: o.method, body: o.body }); return { ok: r.ok, status: r.status, text: await r.text() } } }),
+      mods: Object.freeze({ list: n => { need('mods.read'); try { return fs.readdirSync(P('instances', safe(n), 'mods')) } catch { return [] } } }),
+    });
+    vm.runInNewContext(code, { lime: api, console: { log: api.log } }, { timeout: 3000, filename: file });
+  }
+  function scan() {
+    tabs.clear(); const out = [], stt = rj(PST) || {}; let ds = [];
+    try { ds = fs.readdirSync(PD, { withFileTypes: true }).filter(d => d.isDirectory() && !d.name.startsWith('_')).map(d => d.name) } catch { }
+    for (const d of ds) {
+      const dir = path.join(PD, d), m = rj(path.join(dir, 'plugin.json')); if (!m || !m.id) continue;
+      const id = String(m.id).replace(/[^\w-]/g, ''), info = { id, name: String(m.name || id), version: String(m.version || ''), description: String(m.description || ''), permissions: Array.isArray(m.permissions) ? m.permissions.map(String) : [], enabled: !!stt[id], error: '' };
+      if (info.enabled) { try { runPlugin(info, dir, m) } catch (er) { info.error = er.message } }
+      out.push(info);
+    }
+    return out;
+  }
+  ipcMain.handle('pl:list', () => cache || (cache = scan()));
+  ipcMain.handle('pl:reload', () => (cache = scan()));
+  ipcMain.handle('pl:tabs', () => { if (!cache) cache = scan(); return [...tabs.values()] });
+  ipcMain.handle('pl:toggle', (e, id) => { const s = rj(PST) || {}; s[id] = !s[id]; wj(PST, s); return (cache = scan()) });
+  ipcMain.handle('pl:folder', () => { fs.mkdirSync(PD, { recursive: true }); shell.openPath(PD) });
+  ipcMain.handle('pl:sample', () => {
+    const d = path.join(PD, 'hello'); fs.mkdirSync(d, { recursive: true });
+    wj(path.join(d, 'plugin.json'), { id: 'hello', name: 'Hello', version: '1.0.0', description: 'Пример: вкладка и запись в журнал', main: 'index.js', permissions: ['ui.tab'] });
+    fs.writeFileSync(path.join(d, 'index.js'), [
+      "lime.log('Привет из плагина!');",
+      "lime.ui.addTab({ id: 'main', title: 'Привет', icon: '👋', html: '<body style=\"font-family:sans-serif;padding:20px\"><h2>Привет из плагина!</h2><p>Эту вкладку добавил плагин.</p></body>' });", ''].join('\n'));
+    return true;
+  });
+
+  /* ================= Локальный сервер ================= */
+  const SV = P('servers'), cfgPath = n => P('servers', safe(n), 'lime-server.json'); let proc = null, curName = '', statIv = null, tun = null, claimOpened = false;
+  const clean = s => String(s).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+  ipcMain.handle('srv:list', () => { try { return fs.readdirSync(SV, { withFileTypes: true }).filter(d => d.isDirectory()).map(d => ({ name: d.name, ...(rj(cfgPath(d.name)) || {}), running: !!proc && curName === d.name })).filter(s => s.mc) } catch { return [] } });
+  ipcMain.handle('srv:create', async (e, { name, mc, core, ram, online }) => {
+    name = String(name || '').replace(/[^\w\- а-яА-Я]/g, '').trim(); if (!name) throw new Error('Введите название сервера');
+    const dir = P('servers', name); if (fs.existsSync(dir)) throw new Error('Сервер с таким названием уже есть');
+    fs.mkdirSync(dir, { recursive: true });
+    try {
+      send('progress', { t: 'Сервер: загрузка ядра…', p: 10 });
+      const base = await ensureVanilla(mc); await ensureJava(base, 'java');
+      if (core === 'paper') {
+        const bs = await J(`https://fill.papermc.io/v3/projects/paper/versions/${mc}/builds`, { headers: UA2 }), b = bs.find(x => x.channel === 'STABLE') || bs[0];
+        if (!b) throw new Error('Paper недоступен для ' + mc); await dl(b.downloads['server:default'].url, path.join(dir, 'server.jar')); fs.mkdirSync(path.join(dir, 'plugins'), { recursive: true });
+      } else if (core === 'fabric') {
+        const l = (await J(`https://meta.fabricmc.net/v2/versions/loader/${mc}`))[0]?.loader.version, i = (await J('https://meta.fabricmc.net/v2/versions/installer')).find(x => x.stable)?.version;
+        if (!l || !i) throw new Error('Fabric недоступен для ' + mc); await dl(`https://meta.fabricmc.net/v2/versions/loader/${mc}/${l}/${i}/server/jar`, path.join(dir, 'server.jar')); fs.mkdirSync(path.join(dir, 'mods'), { recursive: true });
+      } else {
+        const u = base.downloads.server?.url; if (!u) throw new Error('У версии ' + mc + ' нет серверного файла'); await dl(u, path.join(dir, 'server.jar'));
+      }
+      fs.writeFileSync(path.join(dir, 'eula.txt'), 'eula=true\n');
+      fs.writeFileSync(path.join(dir, 'server.properties'), `online-mode=${online ? 'true' : 'false'}\nmotd=Lime Launcher server\n`);
+      wj(cfgPath(name), { mc, core, ram: Math.max(1024, +ram || 3072), online: !!online });
+      send('progress', { t: 'Сервер готов', p: 100 }); return name;
+    } catch (er) { fs.rmSync(dir, { recursive: true, force: true }); throw er }
+  });
+  ipcMain.handle('srv:start', async (e, n) => {
+    if (proc) throw new Error('Сервер уже запущен'); n = safe(n);
+    const cfg = rj(cfgPath(n)); if (!cfg) throw new Error('Сервер не найден');
+    const base = await ensureVanilla(cfg.mc), java = await ensureJava(base, 'java'), pr = spawn(java, [`-Xmx${cfg.ram}M`, `-Xms${Math.min(1024, cfg.ram)}M`, '-jar', 'server.jar', 'nogui'], { cwd: P('servers', n), windowsHide: true });
+    proc = pr; curName = n; const cores = os.cpus().length; let last = null;
+    const out = d => send('srvlog', d + ''); pr.stdout.on('data', out); pr.stderr.on('data', out);
+    statIv = setInterval(() => execFile('powershell', ['-NoProfile', '-Command', `$p=Get-Process -Id ${+pr.pid} -ErrorAction SilentlyContinue; if($p){"$($p.CPU.ToString([cultureinfo]::InvariantCulture)) $($p.WorkingSet64)"}`], { windowsHide: true }, (er, o) => {
+      const [cpu, ws] = String(o || '').trim().split(' ').map(Number); if (!ws) return;
+      const now = Date.now(), pc = last ? Math.max(0, Math.min(100, (cpu - last[0]) / ((now - last[1]) / 1000) / cores * 100)) : 0; last = [cpu, now];
+      send('srvstat', { cpu: Math.round(pc), ram: Math.round(ws / 1048576) });
+    }), 3000);
+    pr.on('error', er => { send('srvlog', 'Ошибка запуска: ' + er.message + '\n'); clearInterval(statIv); proc = null; send('srvstate', { running: false }) });
+    pr.on('close', k => { clearInterval(statIv); send('srvlog', '\n■ Сервер остановлен (код ' + k + ')\n'); proc = null; send('srvstate', { running: false }) });
+    send('srvstate', { running: true, name: n }); return true;
+  });
+  ipcMain.handle('srv:stop', () => { if (!proc) return false; const pr = proc; try { pr.stdin.write('stop\n') } catch { } setTimeout(() => { try { if (proc === pr) pr.kill() } catch { } }, 25000); return true });
+  ipcMain.handle('srv:cmd', (e, t) => { if (proc) proc.stdin.write(String(t).replace(/[\r\n]+/g, ' ') + '\n'); return !!proc });
+  ipcMain.handle('srv:folder', (e, n) => shell.openPath(P('servers', safe(n))));
+  ipcMain.handle('srv:addfiles', async (e, n) => {
+    n = safe(n); const cfg = rj(cfgPath(n)); if (!cfg) return 0;
+    const sub = cfg.core === 'paper' ? 'plugins' : cfg.core === 'fabric' ? 'mods' : ''; if (!sub) throw new Error('Vanilla-сервер не поддерживает моды и плагины: создайте Paper (плагины) или Fabric (моды)');
+    const r = await dialog.showOpenDialog({ properties: ['openFile', 'multiSelections'], filters: [{ name: 'JAR', extensions: ['jar'] }] }); if (r.canceled) return 0;
+    const d = P('servers', n, sub); fs.mkdirSync(d, { recursive: true }); r.filePaths.forEach(f => fs.copyFileSync(f, path.join(d, path.basename(f)))); return r.filePaths.length;
+  });
+  ipcMain.handle('srv:delete', (e, n) => { n = safe(n); if (proc && curName === n) throw new Error('Сначала остановите сервер'); fs.rmSync(P('servers', n), { recursive: true, force: true }); return true });
+  ipcMain.handle('srv:ip', () => Object.values(os.networkInterfaces()).flat().filter(i => i && i.family === 'IPv4' && !i.internal).map(i => i.address));
+
+  /* ================= Туннель playit.gg ================= */
+  // Агент playit скачивается с официального GitHub. При первом запуске он выводит ссылку для привязки (playit.gg/claim/...): лаунчер открывает её в браузере.
+  ipcMain.handle('tun:start', async () => {
+    if (tun) return true;
+    const exe = P('tools', 'playit.exe');
+    if (!fs.existsSync(exe)) {
+      const r = await J('https://api.github.com/repos/playit-cloud/playit-agent/releases/latest'), as = r.assets || [];
+      const a = as.find(x => /windows.*x86_64.*\.exe$/i.test(x.name)) || as.find(x => /windows.*\.exe$/i.test(x.name) && !/x86\./i.test(x.name));
+      if (!a) { shell.openExternal('https://playit.gg/download'); throw new Error('Не нашёл агент playit для Windows. Открыл страницу загрузки: скачайте и положите файл сюда: ' + exe) }
+      await dl(a.browser_download_url, exe);
+    }
+    claimOpened = false; const t = spawn(exe, [], { cwd: P('tools'), windowsHide: true }); tun = t;
+    const on = d => {
+      const s = clean(d); send('srvlog', '[playit] ' + s);
+      const link = s.match(/https:\/\/playit\.gg\/[^\s"'<>]+/); if (link && !claimOpened) { claimOpened = true; shell.openExternal(link[0]) }
+      const ad = s.match(/\b[\w-]+(?:\.[\w-]+)*\.(?:ply\.gg|joinmc\.link|playit\.plus)(?::\d+)?\b/i); if (ad) send('tunstate', { running: true, addr: ad[0] });
+    };
+    t.stdout.on('data', on); t.stderr.on('data', on);
+    t.on('error', er => { send('srvlog', '[playit] ошибка: ' + er.message + '\n'); tun = null; send('tunstate', { running: false }) });
+    t.on('close', () => { tun = null; send('tunstate', { running: false }) });
+    send('tunstate', { running: true }); return true;
+  });
+  ipcMain.handle('tun:stop', () => { try { tun && tun.kill() } catch { } tun = null; send('tunstate', { running: false }); return true });
+  app.on('before-quit', () => { try { proc && proc.kill() } catch { } try { tun && tun.kill() } catch { } });
+};
+
+  try { module.exports({ ipcMain, app, shell, dialog, P, J, POST, dl, send, prog, rj, wj, fs, path, AdmZip, installMod, spawn, execFile, ensureVanilla, ensureJava, ROOT, UA }); } catch (er) { console.error('extras:', er); }
+})();
 app.whenReady().then(() => {
   win = new BrowserWindow({ width: 1120, height: 720, minWidth: 900, minHeight: 600, autoHideMenuBar: true, backgroundColor: '#ffffff', title: 'Lime Launcher', icon: path.join(__dirname, 'icon.png'), webPreferences: { nodeIntegration: true, contextIsolation: false } });
   win.loadFile('index.html');
